@@ -25,6 +25,9 @@ from dotenv import load_dotenv
 # ---------------------------------------------------------------------------
 # Path fix so `src` package resolves when run from project root
 # ---------------------------------------------------------------------------
+# sys.path.insert ensures Python finds the `src` package when the app is
+# launched from the project root with `streamlit run app.py`. Without this,
+# `from src.document_loader import ...` would raise ModuleNotFoundError.
 sys.path.insert(0, os.path.dirname(__file__))
 
 from src.document_loader import load_from_bytes
@@ -36,11 +39,38 @@ from src.qa_chain import answer_question
 # Helpers
 # ---------------------------------------------------------------------------
 
+# Display labels for the retrieval modes. Two variants:
+# - VERBOSE: shown in the sidebar selector (includes the algorithm name)
+# - SHORT:   shown next to assistant turns in the chat history
+#
+# What each mode does under the hood:
+# - "semantic" → embed query → FAISS IndexFlatL2.search() → return nearest chunks.
+#                "Semantic" is the *technique* (matching by meaning, not exact words);
+#                FAISS is just the library that makes the vector lookup fast.
+#                Swapping FAISS for Pinecone, Qdrant, Chroma, or even raw NumPy
+#                would still be "semantic" search.
+# - "keyword"  → tokenise query → BM25Okapi term-frequency scoring (no FAISS involved).
+# - "hybrid"   → run both of the above, fuse their rankings with Reciprocal Rank Fusion.
+RETRIEVAL_MODE_LABELS_VERBOSE = {
+    "semantic": "🔍 Semantic",
+    "keyword":  "🔑 Keyword (BM25)",
+    "hybrid":   "⚡ Hybrid (RRF)",
+}
+RETRIEVAL_MODE_LABELS_SHORT = {
+    "semantic": "🔍 Semantic",
+    "keyword":  "🔑 Keyword",
+    "hybrid":   "⚡ Hybrid",
+}
+
+
 def _confidence_badge(confidence: float) -> str:
     """Return an emoji label for a 0–100 query match score.
 
     Scores are relative within the retrieved set: best chunk → ~90%, worst → ~50%.
     """
+    # Three tiers give an at-a-glance signal without the user needing to read the number.
+    # Thresholds (75 / 60) split the [50–90%] range into equal thirds.
+    # Green = strong match, yellow = moderate, red = weakest in this retrieved set
     if confidence >= 75:
         return f"🟢 {confidence:.1f}%"
     elif confidence >= 60:
@@ -51,6 +81,9 @@ def _confidence_badge(confidence: float) -> str:
 # ---------------------------------------------------------------------------
 # Load environment variables from .env (if present)
 # ---------------------------------------------------------------------------
+# load_dotenv reads a .env file in the project root (if it exists) and injects
+# its contents as environment variables. This lets developers set GROQ_API_KEY
+# locally without hardcoding it or exporting it in every terminal session.
 load_dotenv()
 
 # ---------------------------------------------------------------------------
@@ -62,7 +95,8 @@ st.set_page_config(
     layout="wide",
 )
 
-# Hide Streamlit's default Print and Rerun menu options
+# Hide Streamlit's default footer and main menu — they add clutter and expose
+# options (like "Rerun") that aren't useful here.
 st.markdown(
     """
     <style>
@@ -76,14 +110,17 @@ st.markdown(
 # ---------------------------------------------------------------------------
 # Session state initialisation
 # ---------------------------------------------------------------------------
+# st.session_state persists values across Streamlit reruns (triggered by any
+# user interaction). We guard each key with `not in` so it's initialised only
+# once — on first load — and not reset every time the user clicks something.
 if "chat_history" not in st.session_state:
-    st.session_state.chat_history: list = []       # [{"role": "user"|"assistant", "content": str, "sources": list}]
+    st.session_state.chat_history = []       # [{"role": "user"|"assistant", "content": str, "sources": list}]
 
 if "vector_store" not in st.session_state:
-    st.session_state.vector_store: VectorStore | None = None
+    st.session_state.vector_store = None  # holds the built FAISS index (VectorStore | None)
 
 if "index_info" not in st.session_state:
-    st.session_state.index_info: str = ""
+    st.session_state.index_info = ""  # human-readable summary shown in the sidebar
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +131,9 @@ with st.sidebar:
     st.markdown("Upload documents, build the index, then ask questions.")
 
     # --- Groq API key (read from environment only) ---
+    # We intentionally don't render a text input for the key — showing it in
+    # the UI risks it appearing in screen recordings or shared screenshots.
+    # Users set it once in .env or as an OS environment variable.
     groq_api_key = os.environ.get("GROQ_API_KEY", "")
 
     st.divider()
@@ -118,25 +158,36 @@ with st.sidebar:
                 failed = []
                 for uf in uploaded_files:
                     try:
+                        # load_from_bytes detects the file type from content (not
+                        # the extension), writes to a temp file, parses it, and cleans up.
                         pages = load_from_bytes(uf.read(), uf.name)
                         all_pages.extend(pages)
                     except Exception as exc:
+                        # Collect failures instead of stopping — one bad file
+                        # shouldn't block the rest from being indexed.
                         failed.append(f"{uf.name}: {exc}")
 
                 if failed:
                     st.error("Failed to load:\n" + "\n".join(failed))
 
+                # Split pages into overlapping chunks before embedding.
+                # Smaller chunks give retrieval more precise matches;
+                # overlap prevents answers from being lost at boundaries.
                 chunks = chunk_documents(all_pages)
 
             if chunks:
                 with st.spinner(f"Embedding {len(chunks)} chunks…"):
                     store = VectorStore()
+                    # build() runs the embedding model over all chunks and
+                    # constructs both the FAISS (semantic) and BM25 (keyword) indices.
                     store.build(chunks)
                     st.session_state.vector_store = store
                     st.session_state.index_info = (
                         f"{len(uploaded_files)} file(s) · {len(all_pages)} page(s) · {len(chunks)} chunks"
                     )
-                    st.session_state.chat_history = []   # reset chat on new index
+                    # Reset chat history so previous answers (which reference
+                    # the old index) don't confuse the user after a new upload.
+                    st.session_state.chat_history = []
                 st.success("Index built successfully!")
             else:
                 st.error("No text could be extracted from the uploaded files.")
@@ -152,7 +203,7 @@ with st.sidebar:
     retrieval_mode = st.radio(
         "Retrieval Algorithm",
         options=["semantic", "keyword", "hybrid"],
-        format_func=lambda x: {"semantic": "🔍 Semantic", "keyword": "🔑 Keyword (BM25)", "hybrid": "⚡ Hybrid (RRF)"}[x],
+        format_func=lambda x: RETRIEVAL_MODE_LABELS_VERBOSE[x],
         help="Semantic: dense vector search  |  Keyword: BM25 term matching  |  Hybrid: fuses both via RRF",
         horizontal=True,
     )
@@ -185,7 +236,7 @@ for turn_idx, turn in enumerate(st.session_state.chat_history):
     with st.chat_message(turn_role):
         st.markdown(content)
         if turn_role == "assistant" and turn.get("retrieval_mode"):
-            mode_label = {"semantic": "🔍 Semantic", "keyword": "🔑 Keyword", "hybrid": "⚡ Hybrid"}.get(turn["retrieval_mode"], turn["retrieval_mode"])
+            mode_label = RETRIEVAL_MODE_LABELS_SHORT.get(turn["retrieval_mode"], turn["retrieval_mode"])
             st.caption(f"Retrieved via {mode_label}")
         if sources:
             confidence = turn.get("confidence")
@@ -239,7 +290,7 @@ if question:
         used_mode = result.get("retrieval_mode", retrieval_mode)
 
         st.markdown(answer)
-        mode_label = {"semantic": "🔍 Semantic", "keyword": "🔑 Keyword", "hybrid": "⚡ Hybrid"}.get(used_mode, used_mode)
+        mode_label = RETRIEVAL_MODE_LABELS_SHORT.get(used_mode, used_mode)
         st.caption(f"Retrieved via {mode_label}")
         if sources:
             label = f"📚 Sources ({len(sources)})"

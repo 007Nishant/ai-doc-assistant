@@ -6,13 +6,9 @@ FAISS-backed vector store.
 Responsibilities
 ----------------
 * build(chunks)  – embed all chunks and create an IndexFlatL2 index
-* save(path)     – persist index (.faiss) + metadata (.json) to disk
-* load(path)     – restore from disk
 * search(query, k=5) – embed the query and return top-k chunk dicts
 """
 
-import json
-import os
 from typing import List, Dict, Any
 
 import numpy as np
@@ -20,17 +16,18 @@ import numpy as np
 from src.embeddings import embed_texts, embed_query
 
 
-INDEX_FILE = "index.faiss"
-META_FILE = "metadata.json"
-
+# ---------------------------------------------------------------------------
+# VectorStore class
+# ---------------------------------------------------------------------------
 
 class VectorStore:
     def __init__(self):
-        self._index = None          # faiss.Index
+        self._index = None          # faiss.Index — holds all chunk vectors
+        # _metadata[i] mirrors index vector i — they must stay in sync.
+        # When FAISS returns index position 42, we look up _metadata[42] for
+        # the original text, source filename, and page number.
         self._metadata: List[Dict[str, Any]] = []
-        self._dimension: int = 0
-        self._bm25 = None           # BM25Okapi index
-        self._bm25_corpus: List[List[str]] = []
+        self._bm25 = None           # BM25Okapi — parallel keyword index over the same corpus
 
     # ------------------------------------------------------------------
     # Build
@@ -51,17 +48,24 @@ class VectorStore:
             raise ValueError("chunks list is empty – nothing to index.")
 
         texts = [c["text"] for c in chunks]
-        embeddings: np.ndarray = embed_texts(texts)  # (N, D) float32
+        embeddings: np.ndarray = embed_texts(texts)  # shape: (N, D) float32
 
-        self._dimension = embeddings.shape[1]
-        self._index = faiss.IndexFlatL2(self._dimension)
-        self._index.add(embeddings)
+        # IndexFlatL2: exact brute-force L2 distance search.
+        # We use this (not an approximate index like HNSW) because our index
+        # sizes are small enough that exact search is fast, and we never want
+        # to miss a relevant chunk due to approximation error.
+        self._index = faiss.IndexFlatL2(embeddings.shape[1])  # 384 for all-MiniLM-L6-v2
+        self._index.add(embeddings)  # vectors are stored in insertion order
 
-        # BM25 corpus — simple whitespace tokenisation
-        self._bm25_corpus = [t.lower().split() for t in texts]
-        self._bm25 = BM25Okapi(self._bm25_corpus)
+        # BM25 needs a tokenised corpus. Simple whitespace splitting is fine here —
+        # we don't need stemming or stop-word removal for basic keyword matching.
+        # BM25Okapi keeps its own internal reference to the corpus, so we don't
+        # store it on self.
+        self._bm25 = BM25Okapi([t.lower().split() for t in texts])
 
-        # Store metadata (everything except the raw text to keep it lean)
+        # Store full metadata per chunk, including the text itself.
+        # We keep text in metadata (not just in the FAISS index) because FAISS
+        # only stores vectors — it has no way to return the original text.
         self._metadata = [
             {
                 "text": c["text"],
@@ -73,45 +77,6 @@ class VectorStore:
         ]
 
     # ------------------------------------------------------------------
-    # Persist
-    # ------------------------------------------------------------------
-
-    def save(self, directory: str) -> None:
-        """Save index + metadata to *directory*."""
-        try:
-            import faiss
-        except ImportError as e:
-            raise ImportError("faiss-cpu is required. Run: pip install faiss-cpu") from e
-
-        if self._index is None:
-            raise RuntimeError("Nothing to save – call build() first.")
-
-        os.makedirs(directory, exist_ok=True)
-        faiss.write_index(self._index, os.path.join(directory, INDEX_FILE))
-        with open(os.path.join(directory, META_FILE), "w", encoding="utf-8") as fh:
-            json.dump(self._metadata, fh, ensure_ascii=False, indent=2)
-
-    def load(self, directory: str) -> None:
-        """Load index + metadata from *directory*."""
-        try:
-            import faiss
-        except ImportError as e:
-            raise ImportError("faiss-cpu is required. Run: pip install faiss-cpu") from e
-
-        index_path = os.path.join(directory, INDEX_FILE)
-        meta_path = os.path.join(directory, META_FILE)
-
-        if not os.path.exists(index_path):
-            raise FileNotFoundError(f"FAISS index not found at {index_path}")
-        if not os.path.exists(meta_path):
-            raise FileNotFoundError(f"Metadata file not found at {meta_path}")
-
-        self._index = faiss.read_index(index_path)
-        with open(meta_path, "r", encoding="utf-8") as fh:
-            self._metadata = json.load(fh)
-        self._dimension = self._index.d
-
-    # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
 
@@ -120,15 +85,19 @@ class VectorStore:
         if self._index is None:
             raise RuntimeError("Index not built or loaded. Call build() or load() first.")
 
-        query_vec = embed_query(query)  # (1, D)
+        query_vec = embed_query(query)  # shape: (1, D)
         distances, indices = self._index.search(query_vec, k)
+        # distances[0]: L2 distances in ascending order (lower = more similar)
+        # indices[0]:   corresponding positions in the FAISS index
 
         results: List[Dict[str, Any]] = []
         for dist, idx in zip(distances[0], indices[0]):
-            if idx == -1:           # FAISS returns -1 when there are fewer than k results
+            # FAISS returns -1 for padding when the index has fewer than k vectors.
+            # Skipping these prevents an IndexError on _metadata[-1].
+            if idx == -1:
                 continue
-            chunk = dict(self._metadata[idx])
-            chunk["score"] = float(dist)
+            chunk = dict(self._metadata[idx])  # copy so callers can safely mutate it
+            chunk["score"] = float(dist)       # raw L2 distance; normalised later in qa_chain
             results.append(chunk)
 
         return results
@@ -144,15 +113,18 @@ class VectorStore:
 
         sources = self.unique_sources
         if len(sources) <= 1:
-            # Only one doc – plain search is fine
+            # Only one document — no diversity problem to solve, plain search is fine
             return self.search(query, k=k_per_source * 2)
 
         query_vec = embed_query(query)
-        # Fetch enough candidates to cover all sources k_per_source times
+        # Over-fetch candidates so we have enough results to fill k_per_source
+        # slots for every source, even if one document dominates by chunk count.
         k_total = min(k_per_source * len(sources) * 4, self._index.ntotal)
         distances, indices = self._index.search(query_vec, k_total)
 
-        # Collect up to k_per_source best chunks per source
+        # Bucket top results by source, capping at k_per_source per document.
+        # Without this, a large document could fill all k slots and leave
+        # smaller documents completely unrepresented in the answer context.
         per_source: Dict[str, List[Dict[str, Any]]] = {s: [] for s in sources}
         for dist, idx in zip(distances[0], indices[0]):
             if idx == -1:
@@ -163,7 +135,10 @@ class VectorStore:
             if src in per_source and len(per_source[src]) < k_per_source:
                 per_source[src].append(chunk)
 
-        # Interleave: 1st-best from each source, then 2nd-best, etc.
+        # Interleave results round-robin: 1st best from doc A, 1st best from doc B,
+        # then 2nd best from doc A, 2nd best from doc B, etc.
+        # This ensures the LLM sees context from all documents before hitting
+        # the MAX_CONTEXT_CHARS limit in qa_chain.
         results: List[Dict[str, Any]] = []
         max_len = max(len(v) for v in per_source.values()) if per_source else 0
         for i in range(max_len):
@@ -178,13 +153,16 @@ class VectorStore:
         if self._bm25 is None:
             raise RuntimeError("Index not built. Call build() first.")
 
-        tokens = query.lower().split()
-        scores = self._bm25.get_scores(tokens)
+        tokens = query.lower().split()  # same tokenisation used when building the corpus
+        scores = self._bm25.get_scores(tokens)  # one score per chunk in the corpus
 
-        # Pair scores with metadata and sort descending
+        # Sort all (index, score) pairs descending and take the top k.
+        # We can't ask BM25 for top-k directly; we have to score everything.
         ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)[:k]
         results: List[Dict[str, Any]] = []
         for idx, score in ranked:
+            # score=0 means none of the query tokens appeared in this chunk at all.
+            # Including zero-score chunks would add noise with no signal.
             if score == 0:
                 continue
             chunk = dict(self._metadata[idx])
@@ -201,25 +179,38 @@ class VectorStore:
         if self._index is None or self._bm25 is None:
             raise RuntimeError("Index not built. Call build() first.")
 
-        K_RRF = 60  # standard RRF constant
+        # K_RRF=60 is the standard constant from the original RRF paper
+        # (Cormack et al., 2009). A higher value dampens rank differences;
+        # 60 is widely used in production retrieval systems.
+        K_RRF = 60
+        # Fetch 4x more candidates than we'll return so RRF has a rich pool
+        # to fuse from — both methods may rank the same chunk differently.
         candidate_k = min(k * 4, self._index.ntotal)
 
-        # --- Semantic ranking ---
+        # --- Semantic ranking: nearest neighbours by L2 distance ---
         query_vec = embed_query(query)
-        distances, indices = self._index.search(query_vec, candidate_k)
+        # We only need the ranking order for RRF, not the raw L2 distances —
+        # so we discard the distances array with `_`.
+        _, indices = self._index.search(query_vec, candidate_k)
+        # Map chunk_index → rank (0 = best match)
         semantic_ranks: Dict[int, int] = {
             int(idx): rank
             for rank, idx in enumerate(indices[0])
             if idx != -1
         }
 
-        # --- Keyword ranking ---
+        # --- Keyword ranking: BM25 term frequency scores ---
         tokens = query.lower().split()
         bm25_scores = self._bm25.get_scores(tokens)
         keyword_ranked = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)
         keyword_ranks: Dict[int, int] = {idx: rank for rank, idx in enumerate(keyword_ranked)}
 
         # --- RRF fusion ---
+        # For each chunk seen in either ranking, compute:
+        #   RRF_score = semantic_weight / (K_RRF + sem_rank)
+        #             + (1 - semantic_weight) / (K_RRF + kw_rank)
+        # Chunks missing from one method get a penalty rank of candidate_k,
+        # so they're not completely excluded but score lower than present ones.
         all_ids = set(semantic_ranks) | set(keyword_ranks)
         rrf_scores: Dict[int, float] = {}
         for idx in all_ids:
@@ -231,7 +222,7 @@ class VectorStore:
         results: List[Dict[str, Any]] = []
         for idx in top_k:
             chunk = dict(self._metadata[idx])
-            chunk["score"] = rrf_scores[idx]
+            chunk["score"] = rrf_scores[idx]  # fused RRF score (not comparable to raw L2 or BM25)
             results.append(chunk)
         return results
 
@@ -250,22 +241,3 @@ class VectorStore:
                 seen.add(s)
                 sources.append(s)
         return sources
-
-    @property
-    def is_built(self) -> bool:
-        return self._index is not None and self._index.ntotal > 0
-
-    @property
-    def total_chunks(self) -> int:
-        return self._index.ntotal if self._index else 0
-
-
-# Module-level singleton used by app.py
-_store: VectorStore | None = None
-
-
-def get_store() -> VectorStore:
-    global _store
-    if _store is None:
-        _store = VectorStore()
-    return _store

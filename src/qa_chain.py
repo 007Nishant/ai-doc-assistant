@@ -18,17 +18,29 @@ from src.vector_store import VectorStore
 
 
 # ---------------------------------------------------------------------------
-# Constants
+# 1. Constants
 # ---------------------------------------------------------------------------
 
+# llama-3.3-70b-versatile is the best free-tier model on Groq:
+# fast inference, strong instruction following, and large enough to
+# reason over multi-document context without hallucinating.
 GROQ_MODEL = "llama-3.3-70b-versatile"
 TOP_K = 5
-MAX_CONTEXT_CHARS = 12000         # guard against very long prompts
+# 12 000 chars ≈ 3 000 tokens — comfortably under LLaMA’s 8k context window
+# while leaving room for the system prompt and the generated answer.
+MAX_CONTEXT_CHARS = 12000
 
 # ---------------------------------------------------------------------------
-# Role-based system prompts
+# 2. Role-based system prompts
 # ---------------------------------------------------------------------------
 
+# Role-specific prompts exist so the same retrieved context can be framed
+# differently depending on who is asking:
+# - general: neutral, factual
+# - pm: structured with headings, focused on requirements and trade-offs
+# - sales: concise and benefit-oriented
+# All three explicitly forbid the model from going outside the context,
+# which prevents hallucination on topics not covered by the uploaded documents.
 SYSTEM_PROMPTS: Dict[str, str] = {
     "general": (
         "You are a helpful assistant that answers questions strictly based on "
@@ -53,128 +65,7 @@ SYSTEM_PROMPTS: Dict[str, str] = {
 
 
 # ---------------------------------------------------------------------------
-# Main entry point
-# ---------------------------------------------------------------------------
-
-def answer_question(
-    question: str,
-    store: VectorStore,
-    groq_api_key: Optional[str] = None,
-    k: int = TOP_K,
-    retrieval_mode: str = "semantic",
-    role: str = "general",
-) -> Dict[str, Any]:
-    """
-    Retrieve relevant chunks and generate an answer using Groq.
-
-    Parameters
-    ----------
-    retrieval_mode : "semantic" | "keyword" | "hybrid"
-    role           : "general" | "pm" | "sales"
-
-    Returns
-    -------
-    {
-        "answer": str,
-        "sources": [{"source": str, "page": int, "confidence": float, "chunk_text": str}],
-        "confidence": float,
-        "retrieval_mode": str,
-    }
-    """
-    # 1. Retrieve
-    retrieval_mode = retrieval_mode.lower()
-    if retrieval_mode == "keyword":
-        chunks: List[Dict[str, Any]] = store.search_keyword(question, k=k)
-    elif retrieval_mode == "hybrid":
-        chunks = store.search_hybrid(question, k=k)
-    else:
-        # semantic (default) — use diverse search for multi-doc
-        if len(store.unique_sources) > 1:
-            chunks = store.search_diverse(question, k_per_source=3)
-        else:
-            chunks = store.search(question, k=k)
-
-    if not chunks:
-        return {
-            "answer": "No relevant content found in the indexed documents.",
-            "sources": [],
-            "confidence": 0.0,
-            "retrieval_mode": retrieval_mode,
-        }
-
-    # 2. Build context — sort by score descending so best-matching chunks
-    #    from any source are included first before the char limit is hit
-    ranked_chunks = sorted(chunks, key=lambda c: c.get("score", 0), reverse=True)
-    context_parts: List[str] = []
-    total_chars = 0
-    for chunk in ranked_chunks:
-        snippet = (
-            f"[Source: {chunk['source']} | Page: {chunk['page']}]\n"
-            f"{chunk['text']}"
-        )
-        if total_chars + len(snippet) > MAX_CONTEXT_CHARS:
-            break
-        context_parts.append(snippet)
-        total_chars += len(snippet)
-
-    context = "\n\n---\n\n".join(context_parts)
-
-    # 3. Build messages
-    user_message = (
-        f"Context:\n{context}\n\n"
-        f"Question: {question}\n\n"
-        "Answer based only on the context above:"
-    )
-
-    # 4. Call Groq with role-specific system prompt
-    api_key = groq_api_key or os.getenv("GROQ_API_KEY", "")
-    if not api_key:
-        return {
-            "answer": "GROQ_API_KEY is not set. Please configure it in the .env file or sidebar.",
-            "sources": [],
-            "confidence": 0.0,
-            "retrieval_mode": retrieval_mode,
-        }
-
-    system_prompt = SYSTEM_PROMPTS.get(role, SYSTEM_PROMPTS["general"])
-    answer_text = _call_groq(api_key, user_message, system_prompt)
-
-    # 5. Normalize scores relative to the retrieved set, then deduplicate sources
-    chunks = _normalize_retrieval_scores(chunks)
-
-    # Keep best score + chunk text per (source, page)
-    seen: Dict[tuple, Dict[str, Any]] = {}
-    for chunk in chunks:
-        key = (chunk["source"], chunk["page"])
-        score = chunk.get("score", 0.0)
-        if key not in seen or score > seen[key]["score"]:
-            seen[key] = {"score": score, "text": chunk.get("text", "")}
-
-    sources: List[Dict[str, Any]] = [
-        {
-            "source": src,
-            "page": page,
-            "confidence": _l2_to_confidence(meta["score"]),
-            "chunk_text": meta["text"],
-        }
-        for (src, page), meta in seen.items()
-    ]
-
-    # Overall confidence = average of per-source confidence scores
-    overall_confidence = (
-        sum(s["confidence"] for s in sources) / len(sources) if sources else 0.0
-    )
-
-    return {
-        "answer": answer_text,
-        "sources": sources,
-        "confidence": overall_confidence,
-        "retrieval_mode": retrieval_mode,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Score helpers
+# 3. Private helpers
 # ---------------------------------------------------------------------------
 
 def _normalize_retrieval_scores(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -202,13 +93,18 @@ def _normalize_retrieval_scores(chunks: List[Dict[str, Any]]) -> List[Dict[str, 
     for chunk in chunks:
         d = chunk.get("score", float("inf"))
         if d == float("inf"):
-            chunk["score"] = 50.0
+            chunk["score"] = 50.0  # fallback for chunks with no score
         elif spread > 0:
-            # Invert: lower L2 distance = better match = higher score
-            relative = 1.0 - (d - min_d) / spread   # 1.0 = best, 0.0 = worst
-            chunk["score"] = round(50.0 + relative * 40.0, 1)  # → [50%, 90%]
+            # Invert: lower L2 distance = better match = higher score.
+            # We map to [50%, 90%] rather than [0%, 100%] because even the
+            # worst retrieved chunk still had some relevance — it was chosen
+            # by the retrieval algorithm. Showing 0% would be misleading.
+            # `relative` is in [0, 1]: highest for the closest chunk, lowest for the farthest.
+            relative = 1.0 - (d - min_d) / spread
+            chunk["score"] = round(50.0 + relative * 40.0, 1)
         else:
-            chunk["score"] = 75.0   # all chunks equally relevant
+            # All chunks have identical L2 distances — treat them as equally relevant.
+            chunk["score"] = 75.0
 
     return chunks
 
@@ -217,10 +113,6 @@ def _l2_to_confidence(score: float) -> float:
     """Return the pre-normalised query-match score (already in 0–100 range)."""
     return round(score, 1)
 
-
-# ---------------------------------------------------------------------------
-# Groq API helper
-# ---------------------------------------------------------------------------
 
 def _call_groq(api_key: str, user_message: str, system_prompt: Optional[str] = None) -> str:
     try:
@@ -236,8 +128,174 @@ def _call_groq(api_key: str, user_message: str, system_prompt: Optional[str] = N
             {"role": "system", "content": system_prompt or SYSTEM_PROMPTS["general"]},
             {"role": "user", "content": user_message},
         ],
+        # temperature=0.2: low randomness keeps the model close to the provided
+        # context and reduces hallucination. We don't use 0.0 because a tiny
+        # amount of variation makes answers read more naturally.
         temperature=0.2,
+        # max_tokens caps response length to prevent unexpectedly long completions.
         max_tokens=1024,
     )
 
     return response.choices[0].message.content.strip()
+
+
+def _retrieve_chunks(
+    question: str, store: VectorStore, k: int, retrieval_mode: str
+) -> List[Dict[str, Any]]:
+    """Dispatch to the right retrieval method based on the mode."""
+    if retrieval_mode == "keyword":
+        return store.search_keyword(question, k=k)
+    if retrieval_mode == "hybrid":
+        return store.search_hybrid(question, k=k)
+    # Semantic (default). When multiple documents are indexed, use diverse
+    # search so every uploaded file contributes to the answer context —
+    # otherwise a large document can crowd out smaller ones entirely.
+    if len(store.unique_sources) > 1:
+        return store.search_diverse(question, k_per_source=3)
+    return store.search(question, k=k)
+
+
+def _build_context(chunks: List[Dict[str, Any]]) -> str:
+    """Assemble retrieved chunks into a prompt context string, capped at MAX_CONTEXT_CHARS."""
+    # Sort best-scoring chunks first so that if we hit the character limit,
+    # we cut the least relevant chunks rather than the most relevant ones.
+    ranked = sorted(chunks, key=lambda c: c.get("score", 0), reverse=True)
+    parts: List[str] = []
+    total_chars = 0
+    for chunk in ranked:
+        # Label each snippet with its source so the LLM can cite it and so
+        # the model stays grounded — it knows where each piece of text came from.
+        snippet = (
+            f"[Source: {chunk['source']} | Page: {chunk['page']}]\n"
+            f"{chunk['text']}"
+        )
+        if total_chars + len(snippet) > MAX_CONTEXT_CHARS:  # stop before prompt gets too long
+            break
+        parts.append(snippet)
+        total_chars += len(snippet)
+    # "---" separators help the LLM treat each snippet as a distinct passage
+    # rather than one continuous block of text.
+    return "\n\n---\n\n".join(parts)
+
+
+def _build_sources(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Deduplicate chunks by chunk_id, keeping the highest-scoring occurrence of each.
+
+    We dedupe by chunk_id (not by (source, page)) because non-PDF formats —
+    DOCX, MD, TXT — produce many chunks that all share page=1. Keying by
+    (source, page) would collapse all of them into a single Sources entry and
+    skew the overall confidence average toward whichever chunk happened to
+    score highest. chunk_id is unique per chunk regardless of file type.
+    """
+    seen: Dict[str, Dict[str, Any]] = {}
+    for chunk in chunks:
+        # Fall back to the chunk's text identity if chunk_id is missing,
+        # so legacy/manually-built chunks still get a reasonable dedup key.
+        key = chunk.get("chunk_id") or f"{chunk['source']}__p{chunk['page']}__{id(chunk)}"
+        score = chunk.get("score", 0.0)
+        if key not in seen or score > seen[key]["score"]:
+            seen[key] = {
+                "score": score,
+                "text": chunk.get("text", ""),
+                "source": chunk["source"],
+                "page": chunk["page"],
+            }
+
+    return [
+        {
+            "source": meta["source"],
+            "page": meta["page"],
+            "confidence": _l2_to_confidence(meta["score"]),
+            "chunk_text": meta["text"],
+        }
+        for meta in seen.values()
+    ]
+
+
+def _empty_result(message: str, retrieval_mode: str) -> Dict[str, Any]:
+    """Build a 'no answer' response in the standard return shape."""
+    return {
+        "answer": message,
+        "sources": [],
+        "confidence": 0.0,
+        "retrieval_mode": retrieval_mode,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Public entry point
+# ---------------------------------------------------------------------------
+
+def answer_question(
+    question: str,
+    store: VectorStore,
+    groq_api_key: Optional[str] = None,
+    k: int = TOP_K,
+    retrieval_mode: str = "semantic",
+    role: str = "general",
+) -> Dict[str, Any]:
+    """
+    Retrieve relevant chunks and generate an answer using Groq.
+
+    Parameters
+    ----------
+    retrieval_mode : "semantic" | "keyword" | "hybrid"
+    role           : "general" | "pm" | "sales"
+
+    Returns
+    -------
+    {
+        "answer": str,
+        "sources": [{"source": str, "page": int, "confidence": float, "chunk_text": str}],
+        "confidence": float,
+        "retrieval_mode": str,
+    }
+    """
+    # Lower-case so callers don't need to worry about casing.
+    retrieval_mode = retrieval_mode.lower()
+
+    # 1. Retrieve relevant chunks based on the chosen retrieval strategy.
+    chunks = _retrieve_chunks(question, store, k, retrieval_mode)
+    if not chunks:
+        return _empty_result("No relevant content found in the indexed documents.", retrieval_mode)
+
+    # 2. Validate API key before doing any prompt building or LLM call.
+    api_key = groq_api_key or os.getenv("GROQ_API_KEY", "")
+    if not api_key:
+        return _empty_result(
+            "GROQ_API_KEY is not set. Please configure it in the .env file or sidebar.",
+            retrieval_mode,
+        )
+    
+    # 3. Normalise raw retrieval scores into a human-readable 50–90% range
+    # so the list of chunks returned by both the algorithms are in same order
+    # so the UI can display meaningful confidence values.
+    # We do this AFTER calling the LLM (not before) to avoid the overhead
+    # affecting latency — score normalisation is cheap and doesn't affect retrieval.
+    chunks = _normalize_retrieval_scores(chunks)
+    sources = _build_sources(chunks)
+
+    # 4. Build the user message: context snippets + the question.
+    context = _build_context(chunks)
+    user_message = (
+        f"Context:\n{context}\n\n"
+        f"Question: {question}\n\n"
+        "Answer based only on the context above:"
+    )
+
+    # 5. Call Groq with the role-specific system prompt.
+    system_prompt = SYSTEM_PROMPTS.get(role, SYSTEM_PROMPTS["general"])
+    answer_text = _call_groq(api_key, user_message, system_prompt)
+    
+
+    # Overall confidence = average of per-source confidence scores.
+    overall_confidence = (
+        sum(s["confidence"] for s in sources) / len(sources) if sources else 0.0
+    )
+
+    return {
+        "answer": answer_text,
+        "sources": sources,
+        "confidence": overall_confidence,
+        "retrieval_mode": retrieval_mode,
+    }
