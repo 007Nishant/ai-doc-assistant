@@ -266,16 +266,8 @@ def answer_question(
             "GROQ_API_KEY is not set. Please configure it in the .env file or sidebar.",
             retrieval_mode,
         )
-    
-    # 3. Normalise raw retrieval scores into a human-readable 50–90% range
-    # so the list of chunks returned by both the algorithms are in same order
-    # so the UI can display meaningful confidence values.
-    # We do this AFTER calling the LLM (not before) to avoid the overhead
-    # affecting latency — score normalisation is cheap and doesn't affect retrieval.
-    chunks = _normalize_retrieval_scores(chunks)
-    sources = _build_sources(chunks)
 
-    # 4. Build the user message: context snippets + the question.
+    # 3. Build the user message: context snippets + the question.
     context = _build_context(chunks)
     user_message = (
         f"Context:\n{context}\n\n"
@@ -283,10 +275,16 @@ def answer_question(
         "Answer based only on the context above:"
     )
 
-    # 5. Call Groq with the role-specific system prompt.
+    # 4. Call Groq with the role-specific system prompt.
     system_prompt = SYSTEM_PROMPTS.get(role, SYSTEM_PROMPTS["general"])
     answer_text = _call_groq(api_key, user_message, system_prompt)
-    
+
+    # 5. Normalise raw retrieval scores into a human-readable 50–90% range
+    # so the UI can display meaningful confidence values.
+    # We do this AFTER calling the LLM (not before) to avoid the overhead
+    # affecting latency — score normalisation is cheap and doesn't affect retrieval.
+    chunks = _normalize_retrieval_scores(chunks)
+    sources = _build_sources(chunks)
 
     # Overall confidence = average of per-source confidence scores.
     overall_confidence = (
